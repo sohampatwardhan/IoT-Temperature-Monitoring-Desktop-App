@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>IoT Temperature Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #111827;
+      --accent: #38bdf8;
+      --muted: #94a3b8;
+      --text: #e2e8f0;
+      --danger: #f87171;
+    }
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(circle at 20% 20%, rgba(56,189,248,0.07), transparent 25%),
+                  radial-gradient(circle at 80% 10%, rgba(244,114,182,0.05), transparent 25%),
+                  var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .wrap {
+      width: min(1100px, 95vw);
+      padding: 32px;
+      border-radius: 18px;
+      background: linear-gradient(135deg, rgba(255,255,255,0.03), rgba(255,255,255,0));
+      box-shadow: 0 20px 60px rgba(0,0,0,0.35);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255,255,255,0.05);
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      margin: 0;
+      font-size: 26px;
+      letter-spacing: 0.5px;
+    }
+    .controls {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    select {
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid rgba(255,255,255,0.08);
+      background: rgba(255,255,255,0.05);
+      color: var(--text);
+      min-width: 110px;
+    }
+    .cards {
+      margin-top: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      padding: 16px;
+      border-radius: 12px;
+      background: var(--panel);
+      border: 1px solid rgba(255,255,255,0.05);
+    }
+    .label {
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .value {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+    .subtext {
+      font-size: 13px;
+      color: var(--muted);
+      margin-top: 6px;
+    }
+    canvas {
+      margin-top: 22px;
+      width: 100%;
+      height: 360px;
+      background: var(--panel);
+      border-radius: 14px;
+      border: 1px solid rgba(255,255,255,0.05);
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>IoT Temperature Dashboard</h1>
+        <div class="subtext">Live readings from ESP32</div>
+      </div>
+      <div class="controls">
+        <label>
+          Window
+          <select id="window">
+            <option value="5m">Last 5 minutes</option>
+            <option value="10m" selected>Last 10 minutes</option>
+            <option value="30m">Last 30 minutes</option>
+            <option value="1h">Last 1 hour</option>
+            <option value="6h">Last 6 hours</option>
+            <option value="12h">Last 12 hours</option>
+            <option value="24h">Last 24 hours</option>
+          </select>
+        </label>
+        <label>
+          Units
+          <select id="unit">
+            <option value="c">°C</option>
+            <option value="f">°F</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <div class="cards">
+      <div class="card">
+        <div class="label">Current</div>
+        <div class="value" id="currentValue">--</div>
+        <div class="subtext" id="currentTime">Waiting for data…</div>
+      </div>
+      <div class="card">
+        <div class="label">Average (window)</div>
+        <div class="value" id="avgValue">--</div>
+        <div class="subtext" id="avgMeta">--</div>
+      </div>
+      <div class="card">
+        <div class="label">Samples</div>
+        <div class="value" id="countValue">0</div>
+        <div class="subtext" id="countMeta">--</div>
+      </div>
+    </div>
+
+    <canvas id="chart" width="1000" height="360"></canvas>
+    <div class="status" id="status">Polling /api/summary … | Server IP: {{ server_ip }} | TCP Port: 9000</div>
+  </div>
+
+  <script>
+    const windowSelect = document.getElementById('window');
+    const unitSelect = document.getElementById('unit');
+    const statusEl = document.getElementById('status');
+    const currentValueEl = document.getElementById('currentValue');
+    const currentTimeEl = document.getElementById('currentTime');
+    const avgValueEl = document.getElementById('avgValue');
+    const avgMetaEl = document.getElementById('avgMeta');
+    const countValueEl = document.getElementById('countValue');
+    const countMetaEl = document.getElementById('countMeta');
+    const canvas = document.getElementById('chart');
+    const ctx = canvas.getContext('2d');
+
+    let pollTimer = null;
+
+    function unitLabel(unit) {
+      return unit === 'f' ? '°F' : '°C';
+    }
+
+    function formatTemp(val) {
+      return Number(val).toFixed(2);
+    }
+
+    function renderChart(points, unit) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (!points || !points.length) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '14px Inter, sans-serif';
+        ctx.fillText('Waiting for data…', 16, 24);
+        return;
+      }
+
+      const times = points.map(p => new Date(p.timestamp).getTime());
+      const values = points.map(p => unit === 'f' ? p.f : p.c);
+
+      const minTime = Math.min(...times);
+      const maxTime = Math.max(...times);
+      const minVal = Math.min(...values);
+      const maxVal = Math.max(...values);
+
+      const padding = 50;
+      const width = canvas.width - padding * 2;
+      const height = canvas.height - padding * 2;
+
+      const timeRange = Math.max(1, maxTime - minTime);
+      const valRange = Math.max(0.5, maxVal - minVal);
+
+      function xFor(t) {
+        return padding + ((t - minTime) / timeRange) * width;
+      }
+      function yFor(v) {
+        return padding + height - ((v - minVal) / valRange) * height;
+      }
+
+      // Axes
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padding, padding);
+      ctx.lineTo(padding, padding + height);
+      ctx.lineTo(padding + width, padding + height);
+      ctx.stroke();
+
+      // Line
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      points.forEach((p, i) => {
+        const x = xFor(times[i]);
+        const y = yFor(values[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      // Points
+      ctx.fillStyle = '#38bdf8';
+      points.forEach((p, i) => {
+        const x = xFor(times[i]);
+        const y = yFor(values[i]);
+        ctx.beginPath();
+        ctx.arc(x, y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // Y-axis Labels
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '12px Inter, sans-serif';
+      ctx.fillText(`${formatTemp(minVal)}${unitLabel(unit)}`, 8, padding + height);
+      ctx.fillText(`${formatTemp(maxVal)}${unitLabel(unit)}`, 8, padding + 12);
+
+      // X-axis Labels
+      const numXLabels = Math.min(6, points.length);
+      if (numXLabels > 1) {
+        for (let i = 0; i < numXLabels; i++) {
+          const idx = Math.floor((i / (numXLabels - 1)) * (points.length - 1));
+          const point = points[idx];
+          const x = xFor(times[idx]);
+          const date = new Date(point.timestamp);
+          
+          // Format time label based on window size
+          const windowValue = windowSelect.value;
+          let timeLabel;
+          if (windowValue === '5m' || windowValue === '10m' || windowValue === '30m') {
+            // Show minutes:seconds for short windows
+            timeLabel = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          } else if (windowValue === '1h' || windowValue === '6h') {
+            // Show hour:minute for medium windows
+            timeLabel = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          } else {
+            // Show month/day hour:minute for long windows
+            timeLabel = date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+          }
+          
+          ctx.save();
+          ctx.translate(x, padding + height + 12);
+          ctx.rotate(-Math.PI / 4);
+          ctx.textAlign = 'right';
+          ctx.fillText(timeLabel, 0, 0);
+          ctx.restore();
+        }
+      }
+    }
+
+    async function fetchData() {
+      const windowValue = windowSelect.value;
+      try {
+        const resp = await fetch(`/api/summary?window=${windowValue}`);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        updateUI(data);
+        statusEl.textContent = `Updated: ${(new Date()).toLocaleTimeString()} – window: ${windowValue} – IP address: {{ server_ip }}`;
+      } catch (err) {
+        statusEl.textContent = `Error fetching data: ${err.message}`;
+      }
+    }
+
+    function updateUI(data) {
+      const unit = unitSelect.value;
+      const points = data.points || [];
+      const current = data.current;
+      const average = data.average;
+
+      if (current) {
+        const value = unit === 'f' ? current.f : current.c;
+        currentValueEl.textContent = `${formatTemp(value)}${unitLabel(unit)}`;
+        currentTimeEl.textContent = new Date(current.timestamp).toLocaleString();
+      } else {
+        currentValueEl.textContent = '--';
+        currentTimeEl.textContent = 'Waiting for data…';
+      }
+
+      if (average) {
+        const value = unit === 'f' ? average.f : average.c;
+        avgValueEl.textContent = `${formatTemp(value)}${unitLabel(unit)}`;
+        avgMetaEl.textContent = `Across ${points.length} sample(s)`;
+      } else {
+        avgValueEl.textContent = '--';
+        avgMetaEl.textContent = 'No data yet';
+      }
+
+      countValueEl.textContent = points.length;
+      if (points.length) {
+        const first = new Date(points[0].timestamp);
+        const last = new Date(points[points.length - 1].timestamp);
+        countMetaEl.textContent = `${first.toLocaleTimeString()} – ${last.toLocaleTimeString()}`;
+      } else {
+        countMetaEl.textContent = '--';
+      }
+
+      renderChart(points, unit);
+    }
+
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      fetchData();
+      pollTimer = setInterval(fetchData, 2000);
+    }
+
+    windowSelect.addEventListener('change', startPolling);
+    unitSelect.addEventListener('change', () => fetchData());
+
+    startPolling();
+  </script>
+</body>
+</html>
